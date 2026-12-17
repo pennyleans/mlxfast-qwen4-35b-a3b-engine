@@ -58,10 +58,50 @@ enum Qwen4ExpWideRMSNorm {
         return launch(x, weight: weight, eps: eps)
     }
 
+    private struct LaunchKey: Hashable {
+        let dtype: DType
+        let rows: Int
+        let ndim: Int
+        let d0: Int
+        let d1: Int
+        let d2: Int
+        let d3: Int
+    }
+
+    nonisolated(unsafe) private static var launchCache:
+        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
     static func launch(_ x: MLXArray, weight: MLXArray, eps: Float) -> MLXArray {
         let rows = x.size / dimensions
+        let epsArray = Qwen4ExpRMSNormKernel.cachedScalar(eps)
+        let ndim = x.ndim
+        if ndim <= 4 {
+            let d0 = x.dim(0)
+            let d1 = ndim > 1 ? x.dim(1) : 0
+            let d2 = ndim > 2 ? x.dim(2) : 0
+            let d3 = ndim > 3 ? x.dim(3) : 0
+            let key = LaunchKey(
+                dtype: x.dtype, rows: rows, ndim: ndim, d0: d0, d1: d1, d2: d2, d3: d3)
+            let prepared: MLXFast.MLXFastKernel.Launch = lock.withLock {
+                if let cached = launchCache[key] { return cached }
+                let shape: [Int]
+                switch ndim {
+                case 1: shape = [d0]
+                case 2: shape = [d0, d1]
+                case 3: shape = [d0, d1, d2]
+                default: shape = [d0, d1, d2, d3]
+                }
+                let built = kernel.prepare(
+                    template: [("T", x.dtype), ("D", dimensions), ("TG", threads)],
+                    grid: (threads, 1, rows), threadGroup: (threads, 1, 1),
+                    outputShapes: [shape], outputDTypes: [x.dtype])
+                if launchCache.count < 64 { launchCache[key] = built }
+                return built
+            }
+            return prepared([x, weight, epsArray])[0]
+        }
         return kernel(
-            [x, weight, MLXArray([eps])],
+            [x, weight, epsArray],
             template: [("T", x.dtype), ("D", dimensions), ("TG", threads)],
             grid: (threads, 1, rows), threadGroup: (threads, 1, 1),
             outputShapes: [x.shape], outputDTypes: [x.dtype])[0]

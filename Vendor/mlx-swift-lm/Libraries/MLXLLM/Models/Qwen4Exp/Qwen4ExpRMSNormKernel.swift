@@ -63,9 +63,9 @@ enum Qwen4ExpRMSNormKernel {
         return modelType.hasPrefix("qwen4_moe")
     }
 
-    /// Rows of one call the launch serves: decode, verify windows and
-    /// multirow decode (prompt chunks keep the expression).
-    static let maxRows = 2_048
+    /// Rows of one call the launch serves: decode, verify windows, multirow
+    /// decode, and prompt chunks (within Metal's threadgroup grid limit).
+    static let maxRows = 65_535
 
     /// MLX's `threadgroup_size_from_row_size` (N_READS = 4).
     static func reduceThreads(rowSize: Int) -> Int {

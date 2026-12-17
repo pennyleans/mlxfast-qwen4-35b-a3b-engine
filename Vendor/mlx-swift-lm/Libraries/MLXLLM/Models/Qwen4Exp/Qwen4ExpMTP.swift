@@ -127,6 +127,11 @@ final class Qwen4ExpMTPModule: Module {
         precondition(
             hidden.ndim == 3 && hidden.dim(-1) == expectedWidth,
             "Qwen4 Lightning MTP expects hidden shape [batch, tokens, hc_count * hidden_size]")
+        if let fast = Qwen4ExpMTPFuseInputs.apply(
+            self, tokenEmbeddings: tokenEmbeddings, hidden: hidden)
+        {
+            return fast
+        }
         let projectedEmbedding = fcEmbedding(preFcNormEmbedding(tokenEmbeddings))
         let streams = preFcNormHidden(hidden).reshaped(
             hidden.dim(0), hidden.dim(1), hcCount, hiddenSize)
@@ -463,6 +468,12 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         Qwen4ExpWideRMSNorm.preCheck(
             assistant.mtp.preFcNormHidden,
             dtype: Qwen4ExpActivation.hiddenDType(from: target.model.embedTokens))
+        Qwen4ExpDenseIndexKeyOnly.warmKeyOnlySlices(in: assistant.mtp.layers)
+        for layer in assistant.mtp.layers {
+            _ = layer.selfAttn?.prepareTile3()
+        }
+        Qwen4ExpFinalHCFused.preCheck(assistant.mtp.hyperConnectionMixer)
+        Qwen4ExpMTPFuseInputs.preCheck(assistant.mtp)
         assistant.prepareDraftHeadRows()
         assistant.mtp.embedRows.prepare(assistant.target.model.embedTokens)
         return assistant
@@ -2728,12 +2739,29 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         let weight: MLXArray
         let scales: MLXArray
         let biases: MLXArray?
+        let leadingSlices: [Int: (weight: MLXArray, scales: MLXArray, biases: MLXArray?)]
         init(rows: Int, bits: Int, weight: MLXArray, scales: MLXArray, biases: MLXArray?) {
             self.rows = rows
             self.bits = bits
             self.weight = weight
             self.scales = scales
             self.biases = biases
+            var slices: [Int: (weight: MLXArray, scales: MLXArray, biases: MLXArray?)] = [:]
+            var toEval: [MLXArray] = []
+            for prefix in Set(
+                [Qwen4ExpInlineMTPAssistant.draftListDefaultRows]
+                    + Qwen4ExpInlineMTPAssistant.qwen4MoEDraftVocabularyTiers)
+            where prefix > 0 && prefix < rows {
+                let sw = weight[0 ..< prefix]
+                let ss = scales[0 ..< prefix]
+                let sb = biases.map { $0[0 ..< prefix] }
+                slices[prefix] = (sw, ss, sb)
+                toEval.append(sw)
+                toEval.append(ss)
+                if let sb { toEval.append(sb) }
+            }
+            if !toEval.isEmpty { eval(toEval) }
+            self.leadingSlices = slices
         }
     }
 
@@ -2876,9 +2904,16 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         let padded = state.draftListRows?.weight.dim(0) ?? 0
         guard leading + padded < prefixRows else { return nil }
         // Only cache immutable views. Each call projects the current hidden row.
-        let bank = state.draftListPrefix ?? (
-            weight: low.weight[0 ..< leading], scales: low.scales[0 ..< leading],
-            biases: lowBiases[0 ..< leading])
+        let bank =
+            state.draftListPrefix
+            ?? {
+                if let slice = low.leadingSlices[leading], let sb = slice.biases {
+                    return (weight: slice.weight, scales: slice.scales, biases: sb)
+                }
+                return (
+                    weight: low.weight[0 ..< leading], scales: low.scales[0 ..< leading],
+                    biases: lowBiases[0 ..< leading])
+            }()
         if state.draftListPrefix == nil, Qwen4ExpDraftListPick.enabled {
             state.draftListPrefix = bank
         }
@@ -2921,10 +2956,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                     transpose: true, groupSize: Self.draftHeadGroupSize, bits: low.bits,
                     mode: .affine)
             }
+            let slice = low.leadingSlices[rows]
             return quantizedMM(
-                hidden, low.weight[0 ..< rows],
-                scales: low.scales[0 ..< rows],
-                biases: low.biases.map { $0[0 ..< rows] },
+                hidden, slice?.weight ?? low.weight[0 ..< rows],
+                scales: slice?.scales ?? low.scales[0 ..< rows],
+                biases: slice != nil ? slice!.biases : low.biases.map { $0[0 ..< rows] },
                 transpose: true, groupSize: Self.draftHeadGroupSize, bits: low.bits,
                 mode: .affine)
         }

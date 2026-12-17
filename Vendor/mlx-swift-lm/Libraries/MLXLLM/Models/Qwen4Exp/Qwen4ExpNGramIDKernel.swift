@@ -47,7 +47,7 @@ enum Qwen4ExpNGramIDKernel {
 
     /// Widest prompt chunk the launch serves; each thread checks only the
     /// last `(n - 1) <= 7` positions in O(1) time.
-    static let promptMaxWidth = 2_048
+    static let promptMaxWidth = 16_384
     static let promptEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLE_ID_KERNEL_PROMPT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -76,10 +76,27 @@ enum Qwen4ExpNGramIDKernel {
         let batch: Int
     }
 
+    private struct DimsKey: Hashable {
+        let length: Int
+        let width: Int
+    }
+
     private static let cacheLock = NSLock()
     nonisolated(unsafe) private static var operandCache: [TableOperandKey: TableOperands] = [:]
     nonisolated(unsafe) private static var launchCache:
         [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var dimsCache: [DimsKey: MLXArray] = [:]
+
+    private static func cachedDims(length: Int, width: Int) -> MLXArray {
+        let key = DimsKey(length: length, width: width)
+        return cacheLock.withLock {
+            if let hit = dimsCache[key] { return hit }
+            let arr = MLXArray([Int32(length), Int32(width)])
+            eval(arr)
+            if dimsCache.count < 128 { dimsCache[key] = arr }
+            return arr
+        }
+    }
 
     private static func cachedOperands(for tables: Qwen4ExpNGramTables) -> TableOperands {
         let key = TableOperandKey(
@@ -152,7 +169,7 @@ enum Qwen4ExpNGramIDKernel {
             operands.multipliers,
             operands.headVocabSizes,
             operands.headOffsets,
-            MLXArray([Int32(length), Int32(inputWidth)]),
+            cachedDims(length: length, width: inputWidth),
         ])
         return outputs[0]
     }

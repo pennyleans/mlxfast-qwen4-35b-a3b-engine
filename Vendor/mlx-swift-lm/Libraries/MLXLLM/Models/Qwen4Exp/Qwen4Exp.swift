@@ -644,7 +644,12 @@ final class Qwen4ExpGatedResidual: Module {
     }
 
     func mix(_ hyperInput: MLXArray) -> MLXArray {
-        project(hyperInput).mixed
+        if !useCombine, Qwen4ExpHyperConnectionCompile.eligible(hyperInput),
+            let fast = Qwen4ExpFinalHCFused.apply(self, hyperInput)
+        {
+            return fast
+        }
+        return project(hyperInput).mixed
     }
 
     /// Fusion `compile_hyper_connections` + `Qwen4ExpGatedResidual.__call__`:
@@ -3313,6 +3318,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
         preparePromptMoEChecks()
+        Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)
         prepareRouterGEMVSelfChecks()
         prepareNarrowTileSelfChecks()
         prepareSparseRowsSelfChecks()

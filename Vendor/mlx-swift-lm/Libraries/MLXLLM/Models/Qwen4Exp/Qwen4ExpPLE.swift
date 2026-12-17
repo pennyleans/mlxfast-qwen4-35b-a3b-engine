@@ -1582,6 +1582,15 @@ final class Qwen4ExpPLELayer: Module {
         let convState =
             cache?[1]
             ?? MLXArray.zeros([batch, shortConvStateLen, hidden.dim(-1)], dtype: hidden.dtype)
+        if let fast = Qwen4ExpPLEConvKernel.applyForward(
+            hidden: hidden, gated: gated, normed: normed, convState: convState,
+            conv1d: conv1d, shortConvStateLen: shortConvStateLen, convDilation: convDilation,
+            addResidual: false)
+        {
+            cache?[1] = fast.newConv
+            if let cache { cache.offset += width }
+            return fast.output
+        }
         let convOut = shortConv(normed, state: convState)
         let convInput = concatenated([convState, normed], axis: 1)
         cache?[1] =
@@ -1680,6 +1689,29 @@ final class Qwen4ExpPLELayer: Module {
         Qwen4ExpDecodeProfile.dumpTensor("ple.convState", layer: modelLayerIndex, convState)
         Qwen4ExpDecodeProfile.dumpTensor("ple.gated", layer: modelLayerIndex, gated)
         Qwen4ExpDecodeProfile.dumpTensor("ple.normed", layer: modelLayerIndex, normed)
+        if let fast = Qwen4ExpPLEConvKernel.applyForward(
+            hidden: hidden, gated: gated, normed: normed, convState: convState,
+            conv1d: conv1d, shortConvStateLen: shortConvStateLen, convDilation: convDilation,
+            addResidual: addResidual)
+        {
+            let tie = !fused && tieState && width >= Qwen4ExpGDNPrefill.minimumTokens
+            let nextSSM = history[0..., (-tables.contextLen)...]
+                .asType(.float32)
+                .reshaped([batch, 1, 1, tables.contextLen])
+            var staged: [MLXArray] = []
+            for (row, evaluation) in recurrentState.enumerated() {
+                let conv = fast.newConv[row ..< row + 1]
+                let ssm = nextSSM[row ..< row + 1]
+                if tie { staged += [conv, ssm] }
+                do {
+                    try evaluation.stage(modelLayerIndex: pleIndex, conv: conv, ssm: ssm)
+                } catch {
+                    preconditionFailure(
+                        "Qwen4 PLE CBv2 stage failed at layer \(modelLayerIndex): \(error)")
+                }
+            }
+            return tie ? Qwen4ExpGDNPrefill.tie(fast.output, to: staged) : fast.output
+        }
         if fused {
             // One concatenation serves the conv and the staged tail; silu,
             // `gated + conv` and the caller's residual add run in one kernel.
@@ -1817,6 +1849,40 @@ final class Qwen4ExpPLELayer: Module {
         Qwen4ExpDecodeProfile.dumpTensor("ple.convState", layer: modelLayerIndex, convState)
         Qwen4ExpDecodeProfile.dumpTensor("ple.gated", layer: modelLayerIndex, gated)
         Qwen4ExpDecodeProfile.dumpTensor("ple.normed", layer: modelLayerIndex, normed)
+        if let fast = Qwen4ExpPLEConvKernel.applyCaptured(
+            hidden: hidden, gated: gated, normed: normed, convState: convState,
+            conv1d: conv1d, shortConvStateLen: shortConvStateLen, convDilation: convDilation,
+            addResidual: addResidual)
+        {
+            for (row, evaluation) in recurrentState.enumerated() {
+                let convStack =
+                    batch == 1
+                    ? fast.convStacks.reshaped([width, shortConvStateLen, hidden.dim(-1)])
+                    : fast.convStacks[row]
+                let rowHistory = history[row ..< (row + 1)].asType(.float32)
+                let ssmStack = concatenated(
+                    (0 ..< width).map { position in
+                        rowHistory[0..., (position + 1) ..< (position + 1 + tables.contextLen)]
+                    }, axis: 0
+                ).reshaped([width, 1, 1, tables.contextLen])
+                do {
+                    if Qwen4ExpGDNDeferred.active(positions: width), batch == 1 {
+                        try Qwen4ExpGDNDeferred.stageAsReplay(
+                            evaluation, modelLayerIndex: pleIndex, positions: width,
+                            convStack: convStack, ssmStack: ssmStack)
+                    } else {
+                        try evaluation.stageCaptured(
+                            modelLayerIndex: pleIndex,
+                            conv: convStack, ssm: ssmStack, positions: width)
+                    }
+                } catch {
+                    preconditionFailure(
+                        "Qwen4 PLE CBv2 captured stage failed at layer \(modelLayerIndex): \(error)"
+                    )
+                }
+            }
+            return fast.output
+        }
         if fused {
             // One concatenation for the conv and the stacks; each row's SSM
             // stack casts its history once, not once per position.
@@ -1919,9 +1985,18 @@ final class Qwen4ExpPLELayer: Module {
         // QuantizedLinear switches kernels between one row and a verify
         // window (qmv vs qmv_wide), so MTP verify columns would score with
         // different key/value bits than serial decode.
-        let keys = normKey(Qwen4ExpAffineQMM.apply(keyProj, embeddings)).reshaped(
-            hidden.dim(0), hidden.dim(1), hcCount, hiddenSize)
+        let rawKeys = Qwen4ExpAffineQMM.apply(keyProj, embeddings)
         let values = Qwen4ExpAffineQMM.apply(valueProj, embeddings)
+        if mask == nil,
+            let fast = Qwen4ExpPLEMixKernel.apply(
+                hidden: hidden, rawKeys: rawKeys, values: values,
+                normKey: normKey, normQuery: normQuery, normConv: normConv,
+                hcCount: hcCount, hiddenSize: hiddenSize)
+        {
+            return (fast.gated, fast.normed)
+        }
+        let keys = normKey(rawKeys).reshaped(
+            hidden.dim(0), hidden.dim(1), hcCount, hiddenSize)
         let queries = normQuery(hidden).reshaped(
             hidden.dim(0), hidden.dim(1), hcCount, hiddenSize)
         if fused, mask == nil {
@@ -1998,6 +2073,12 @@ final class Qwen4ExpPLELayer: Module {
     func prepareResidentGather() {
         pleEmbedding.prepareResidentGather()
         chainsChecked = Qwen4ExpPLEFusedChains.check(hiddenSize: hiddenSize, hcCount: hcCount)
+        Qwen4ExpPLEMixKernel.preCheck(
+            normKey: normKey, normQuery: normQuery, normConv: normConv,
+            hcCount: hcCount, hiddenSize: hiddenSize)
+        Qwen4ExpPLEConvKernel.preCheck(
+            conv1d: conv1d, shortConvStateLen: shortConvStateLen,
+            convDilation: convDilation, channels: hcCount * hiddenSize)
     }
 
     /// Called after the engine drains, before the model container is dropped.
